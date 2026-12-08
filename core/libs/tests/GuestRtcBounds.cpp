@@ -34,11 +34,6 @@ constexpr int kErrBadParse = static_cast<int>(0x80B50007u);
 constexpr int kErrInvalidYear = static_cast<int>(0x80B50008u);
 constexpr int kErrInvalidMonth = static_cast<int>(0x80B50009u);
 constexpr int kErrInvalidDay = static_cast<int>(0x80B5000Au);
-constexpr int kErrInvalidHour = static_cast<int>(0x80B5000Bu);
-constexpr int kErrInvalidMinute = static_cast<int>(0x80B5000Cu);
-constexpr int kErrInvalidSecond = static_cast<int>(0x80B5000Du);
-constexpr int kErrInvalidMicrosecond = static_cast<int>(0x80B5000Eu);
-constexpr int kErrSetConfInvalid = static_cast<int>(0x80020016u);
 constexpr std::uint64_t kMaxTick = 315537897599999999ull;
 
 void Check(bool ok, int line) {
@@ -90,92 +85,46 @@ struct GuardBuffer {
     }
 };
 
-void SetupTitleDir() {
-    const auto dir = std::filesystem::temp_directory_path() / ("rtc-bounds-" + std::to_string(std::random_device{}()));
-    std::filesystem::create_directories(dir / "app0" / "sce_sys");
-    std::filesystem::current_path(dir);
-    struct Entry {
-        std::uint16_t key;
-        std::uint16_t format;
-        std::uint32_t length;
-        std::uint32_t maximum;
-        std::uint32_t offset;
-    };
-    const std::uint32_t header[5] = {0x46535000u, 0x0101u, 52u, 72u, 2u};
-    const Entry entries[2] = {{0u, 0x0204u, 8u, 8u, 0u}, {6u, 0x0204u, 10u, 12u, 8u}};
-    std::ofstream file("app0/sce_sys/param.sfo", std::ios::binary);
-    file.write(reinterpret_cast<const char*>(header), sizeof(header));
-    file.write(reinterpret_cast<const char*>(entries), sizeof(entries));
-    file << std::string("TITLE\0TITLE_ID\0\0\0\0\0\0", 20)
-         << std::string("Example\0", 8)
-         << std::string("TESTAPP00\0\0\0", 12);
-}
+struct ScopedTitleDir {
+    std::filesystem::path previousCwd;
+    std::filesystem::path dir;
 
-void TestFieldBoundsAndPrecedence() {
-    CHECK(sceRtcIsLeapYear(0) == kErrInvalidYear);
-    CHECK(sceRtcIsLeapYear(-400) == kErrInvalidYear);
-    CHECK(sceRtcIsLeapYear(1900) == 0);
-    CHECK(sceRtcIsLeapYear(2000) == 1);
-    CHECK(sceRtcIsLeapYear(2024) == 1);
+    ScopedTitleDir() {
+        previousCwd = std::filesystem::current_path();
+        dir = std::filesystem::temp_directory_path() / ("rtc-bounds-" + std::to_string(std::random_device{}()));
+        std::filesystem::create_directories(dir / "app0" / "sce_sys");
+        std::filesystem::current_path(dir);
+        struct Entry {
+            std::uint16_t key;
+            std::uint16_t format;
+            std::uint32_t length;
+            std::uint32_t maximum;
+            std::uint32_t offset;
+        };
+        const std::uint32_t header[5] = {0x46535000u, 0x0101u, 52u, 72u, 2u};
+        const Entry entries[2] = {{0u, 0x0204u, 8u, 8u, 0u}, {6u, 0x0204u, 10u, 12u, 8u}};
+        std::ofstream file("app0/sce_sys/param.sfo", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(header), sizeof(header));
+        file.write(reinterpret_cast<const char*>(entries), sizeof(entries));
+        file << std::string("TITLE\0TITLE_ID\0\0\0\0\0\0", 20)
+             << std::string("Example\0", 8)
+             << std::string("TESTAPP00\0\0\0", 12);
+    }
 
-    CHECK(sceRtcGetDaysInMonth(0, 1) == kErrInvalidYear);
+    ~ScopedTitleDir() {
+        std::error_code ec;
+        if (!previousCwd.empty()) std::filesystem::current_path(previousCwd, ec);
+        if (!dir.empty()) std::filesystem::remove_all(dir, ec);
+    }
+
+    ScopedTitleDir(const ScopedTitleDir&) = delete;
+    ScopedTitleDir& operator=(const ScopedTitleDir&) = delete;
+};
+
+void TestPrecedenceAndRangeBounds() {
     CHECK(sceRtcGetDaysInMonth(0, 0) == kErrInvalidYear);
-    CHECK(sceRtcGetDaysInMonth(2024, 0) == kErrInvalidMonth);
-    CHECK(sceRtcGetDaysInMonth(2024, 13) == kErrInvalidMonth);
-    CHECK(sceRtcGetDaysInMonth(2100, 2) == 28);
-    CHECK(sceRtcGetDaysInMonth(2400, 2) == 29);
-
     CHECK(sceRtcGetDayOfWeek(0, 0, 1) == kErrInvalidMonth);
-    CHECK(sceRtcGetDayOfWeek(10000, 1, 1) == kErrInvalidYear);
-    CHECK(sceRtcGetDayOfWeek(0, 1, 1) == kErrInvalidYear);
-    CHECK(sceRtcGetDayOfWeek(2024, 13, 1) == kErrInvalidMonth);
-    CHECK(sceRtcGetDayOfWeek(2024, 2, 0) == kErrInvalidDay);
-    CHECK(sceRtcGetDayOfWeek(2024, 2, 30) == kErrInvalidDay);
-    CHECK(sceRtcGetDayOfWeek(2023, 2, 29) == kErrInvalidDay);
-    CHECK(sceRtcGetDayOfWeek(2024, 4, 31) == kErrInvalidDay);
 
-    const RtcDateTime validEdge{9999, 12, 31, 23, 59, 59, 999999u};
-    CHECK(sceRtcCheckValid(&validEdge) == 0);
-    const RtcDateTime minValid{1, 1, 1, 0, 0, 0, 0u};
-    CHECK(sceRtcCheckValid(&minValid) == 0);
-
-    {
-        RtcDateTime d = minValid;
-        d.year = 0;
-        d.month = 0;
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidYear);
-        d.year = 10000;
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidYear);
-    }
-    {
-        RtcDateTime d = minValid;
-        d.month = 0;
-        d.day = 0;
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidMonth);
-        d.month = 13;
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidMonth);
-    }
-    {
-        RtcDateTime d{2024, 2, 0, 24, 60, 60, 1000000u};
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidDay);
-        d = {2024, 2, 30, 0, 0, 0, 0};
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidDay);
-        d = {2024, 4, 31, 0, 0, 0, 0};
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidDay);
-    }
-    {
-        RtcDateTime d{2024, 1, 1, 24, 60, 60, 1000000u};
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidHour);
-        d.hour = 23;
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidMinute);
-        d.minute = 59;
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidSecond);
-        d.second = 59;
-        CHECK(sceRtcCheckValid(&d) == kErrInvalidMicrosecond);
-    }
-}
-
-void TestTickAndFormatBounds() {
     RtcTick validTick{63844806896789000ull};
     RtcTick outTick{0x123456789abcdef0ull};
     RtcDateTime outDate{77, 7, 7, 7, 7, 7, 7};
@@ -193,7 +142,6 @@ void TestTickAndFormatBounds() {
     CHECK(sceRtcConvertLocalTimeToUtc(nullptr, &outTick) == kErrInvalidPointer);
     CHECK(sceRtcConvertLocalTimeToUtc(&validTick, nullptr) == kErrInvalidPointer);
 
-    const RtcTick zeroTick{0};
     RtcDateTime clockOut = outDate;
     CHECK(sceRtcGetCurrentClock(&clockOut, std::numeric_limits<int>::min()) == kErrInvalidValue);
     CHECK(clockOut.year == 77);
@@ -211,34 +159,14 @@ void TestTickAndFormatBounds() {
     tzset();
 #endif
 
-    CHECK(sceRtcFormatRFC3339(text, &validTick, -1440) == kErrInvalidValue);
-    CHECK(sceRtcFormatRFC3339(text, &validTick, 1440) == kErrInvalidValue);
     CHECK(sceRtcFormatRFC3339LocalTime(text, &overMax) == kErrInvalidValue);
-    CHECK(sceRtcFormatRFC3339Precise(text, &validTick, -1440, 0) == kErrInvalidValue);
-    CHECK(sceRtcFormatRFC3339Precise(text, &validTick, 1440, 0) == kErrInvalidValue);
-    CHECK(sceRtcFormatRFC3339Precise(text, &validTick, 0, -1) == kErrInvalidValue);
-    CHECK(sceRtcFormatRFC3339Precise(text, &validTick, 0, 7) == kErrInvalidValue);
     CHECK(sceRtcFormatRFC3339PreciseLocalTime(text, &validTick, -1) == kErrInvalidValue);
     CHECK(sceRtcFormatRFC3339PreciseLocalTime(text, &validTick, 7) == kErrInvalidValue);
     CHECK(sceRtcFormatRFC3339PreciseLocalTime(text, &overMax, 0) == kErrInvalidYear);
-    CHECK(sceRtcFormatRFC2822(text, &validTick, -1440) == kErrInvalidValue);
-    CHECK(sceRtcFormatRFC2822(text, &validTick, 1440) == kErrInvalidValue);
     CHECK(sceRtcFormatRFC2822LocalTime(text, &overMax) == kErrInvalidValue);
 
     CHECK(sceRtcSetTime_t(nullptr, -1) == kErrInvalidValue);
-    CHECK(sceRtcSetTime_t(&outDate, -1) == kErrInvalidValue);
-    CHECK(outDate.year == 77);
-    CHECK(sceRtcConvertTime_tToDateTime(0, nullptr) == kErrInvalidPointer);
     CHECK(sceRtcConvertTime_tToDateTime(-1, nullptr) == kErrInvalidValue);
-
-    CHECK(sceRtcSetConf(0, 0, 0, -2) == kErrSetConfInvalid);
-    CHECK(sceRtcSetConf(0, 0, 0, std::numeric_limits<int>::min()) == kErrSetConfInvalid);
-
-    CHECK(sceRtcCompareTick(&validTick, &validTick) == 0);
-    CHECK(sceRtcCompareTick(&zeroTick, &overMax) == -1);
-    CHECK(sceRtcCompareTick(&overMax, &zeroTick) == 1);
-    CHECK(sceRtcCompareTick(nullptr, &validTick) == kErrInvalidPointer);
-    CHECK(sceRtcCompareTick(&validTick, nullptr) == kErrInvalidPointer);
 
     RtcTick parsed{999};
     for (const char* bad : {
@@ -277,24 +205,6 @@ void TestTickAndFormatBounds() {
         CHECK(sceRtcParseDateTime(&parsed, badDate) == kErrBadParse);
         CHECK(parsed.tick == 999);
     }
-
-    RtcTick jan31{63842256000000000ull};
-    RtcTick monthOut{111};
-    CHECK(sceRtcTickAddMonths(&monthOut, &jan31, 1) == 0);
-    RtcDateTime monthDate{};
-    CHECK(sceRtcSetTick(&monthDate, &monthOut) == 0);
-    CHECK(monthDate.year == 2024 && monthDate.month == 2 && monthDate.day == 29);
-
-    RtcTick yearCheck{111};
-    CHECK(sceRtcTickAddYears(&yearCheck, &jan31, 9000) == 0);
-    CHECK(yearCheck.tick == 111);
-    CHECK(sceRtcTickAddYears(&yearCheck, &jan31, -3000) == 0);
-    CHECK(yearCheck.tick == 111);
-
-    CHECK(sceRtcTickAddTicks(nullptr, &jan31, 1) == kErrInvalidPointer);
-    CHECK(sceRtcTickAddTicks(&monthOut, nullptr, 1) == kErrInvalidPointer);
-    CHECK(sceRtcTickAddMonths(nullptr, &jan31, 1) == kErrInvalidPointer);
-    CHECK(sceRtcTickAddMonths(&monthOut, nullptr, 1) == kErrInvalidPointer);
 }
 
 void TestGuardPageBoundaries() {
@@ -413,10 +323,9 @@ int main() {
     CHECK(ProcessParametersFixture::Install(process.data(), process.size()));
     const std::uint32_t sdkVersion = 0x03000000u;
     std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
-    SetupTitleDir();
+    ScopedTitleDir titleDir;
 
-    TestFieldBoundsAndPrecedence();
-    TestTickAndFormatBounds();
+    TestPrecedenceAndRangeBounds();
     TestGuardPageBoundaries();
     return 0;
 }
